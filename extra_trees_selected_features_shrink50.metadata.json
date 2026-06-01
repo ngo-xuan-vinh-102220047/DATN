@@ -1,0 +1,35 @@
+{
+  "model_name": "extra_trees_selected_features_shrink50",
+  "feature_cols": [
+    "SOH",
+    "charge_discharge_capacity_peak_mAh",
+    "Discharge_CapacitymAh_max",
+    "Discharge_CapacitymAh_mean",
+    "Discharge_CapacitymAh_min",
+    "Discharge_CapacitymAh_std",
+    "Discharge_EnergymWh_max",
+    "Discharge_EnergymWh_mean",
+    "Discharge_EnergymWh_min",
+    "Discharge_EnergymWh_std",
+    "CurrentmA_max",
+    "CurrentmA_mean",
+    "CurrentmA_min",
+    "CurrentmA_std",
+    "VoltageV_max",
+    "VoltageV_mean",
+    "VoltageV_min",
+    "VoltageV_std"
+  ],
+  "feature_count": 18,
+  "val_metrics": {
+    "mae": 21.047481864920066,
+    "rmse": 25.99048774596425,
+    "r2": 0.9984235204639033
+  },
+  "test_metrics": {
+    "mae": 17.393497830403767,
+    "rmse": 22.21574040552848,
+    "r2": 0.9987881358774268
+  },
+  "source_model": "extra_trees_selected_features.joblib"
+}

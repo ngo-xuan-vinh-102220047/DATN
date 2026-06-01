@@ -34,7 +34,7 @@ from datetime import date, timedelta          # ← for time estimates
 
 BASE_DIR = os.path.dirname(__file__)
 MODELS_DIR = os.path.join(BASE_DIR, "CX2_outputs_full", "06_model_benchmarks", "models")
-PREFERRED_MODEL = os.path.join(MODELS_DIR, "extra_trees_selected_features_shrink100.joblib")
+PREFERRED_MODEL = os.path.join(MODELS_DIR, "extra_trees_selected_features_shrink50.joblib")
 ALT_MODEL       = os.path.join(MODELS_DIR, "extra_trees_selected_features.joblib")
 ALT_MODEL_2     = os.path.join(MODELS_DIR, "extra_trees.joblib")
 FALLBACK_CSV    = os.path.join(BASE_DIR,   "battery_cycle_level_features.csv")
@@ -63,7 +63,17 @@ FEATURE_ORDER = [
 
 # ─── Default cycles-per-day assumption ───────────────────────────────────────
 CYCLES_PER_DAY_DEFAULT = 0.5    # moderate laptop user: one full cycle every 2 days
-EOL_SOH_PCT            = 80.0   # industry-standard end-of-life threshold (80 % SOH)
+
+# ─── SOH thresholds ───────────────────────────────────────────────────────────
+# SOH_TRAINING_EOL : the SOH level the model was trained to predict *until*.
+#   The model's RUL output = "cycles remaining until battery SOH hits this value."
+#   This calibrates deg_per_cycle and MUST NOT be changed by the user at runtime.
+SOH_TRAINING_EOL       = 80.0   # industry-standard training EOL (80 % SOH)
+
+# EOL_SOH_PCT_DEFAULT : the user-facing "low health" warning threshold.
+#   Defaults to 90 % so the "low health date" appears EARLIER than model EOL.
+#   The user can change this interactively via the GUI spinbox.
+EOL_SOH_PCT_DEFAULT    = 90.0
 
 # ─── Optional dependency guards ──────────────────────────────────────────────
 try:
@@ -283,85 +293,146 @@ def gui_thread_worker(report_path, samples, interval, callback):
 # NEW: Time-estimate conversion
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def compute_time_estimates(rul_cycles, soh_raw, cycles_per_day=CYCLES_PER_DAY_DEFAULT):
-    """Convert a cycle-based RUL prediction to human-readable time estimates.
+def compute_time_estimates(rul_cycles, soh_raw, cycles_per_day=CYCLES_PER_DAY_DEFAULT,
+                           eol_soh_pct=EOL_SOH_PCT_DEFAULT):
+    """Convert a cycle-based RUL prediction into two distinct time-based outputs.
 
-    The model predicts how many charge–discharge cycles remain before the battery
-    reaches its end-of-life threshold (conventionally 80 % of original capacity).
-    Dividing by *cycles_per_day* converts that into a calendar duration.
+    Two separate concepts are kept strictly apart
+    ---------------------------------------------
+    1. Model EOL  (fixed anchor)
+       The model was trained to predict RUL until SOH = SOH_TRAINING_EOL (80 %).
+       "days_remaining" is simply  rul_cycles / cycles_per_day  and marks when
+       the battery reaches the training end-of-life.  This is the denominator
+       used to calibrate the degradation rate.
 
-    Degradation model
-    -----------------
-    Linear interpolation from current SOH → 80 % SOH over *rul_cycles* cycles.
-    This is an approximation; real degradation is slightly convex (faster at end),
-    so actual end-of-life may arrive somewhat sooner than calculated.
+    2. User threshold  (configurable)
+       "eol_soh_pct" is an arbitrary SOH level the user cares about (default 90 %).
+       The code interpolates (or extrapolates) along the degradation curve to find
+       exactly when that threshold is crossed.  This date is INDEPENDENT of
+       "days_remaining" and will typically be earlier (if eol_soh_pct > 80 %).
 
-    Parameters
-    ----------
-    rul_cycles    : float  – remaining useful life in cycles from the ML model
-    soh_raw       : float  – SOH as stored in the feature vector.
-                             May be normalised (0–1) or percentage (0–100).
-    cycles_per_day: float  – user's average full charge–discharge cycles per day
+    Degradation rate calibration
+    ----------------------------
+    deg_per_cycle  is anchored to  SOH_TRAINING_EOL (80 %),  NOT to eol_soh_pct.
+    Changing eol_soh_pct therefore only affects the threshold calculation, not the
+    rate — which is the physically correct behaviour.
 
     Returns
     -------
-    dict  with keys:
-        days_remaining   float  – total days until EOL
-        years            int    – whole years component
-        months           int    – remaining months component (after whole years)
-        low_health_date  date   – calendar date when battery hits ~80 % SOH
-        soh_pct          float  – SOH normalised to 0–100 scale
-        deg_per_cycle    float  – SOH drop per cycle (pct / cycle)
-        projections      list   – [{'date': date, 'soh': float}, …] for +1…+5 yr
-    Returns None when inputs are invalid.
+    dict or None (if inputs are invalid).
+    Keys:
+        soh_pct               float  – SOH normalised to 0-100 %
+        deg_per_cycle         float  – SOH drop per cycle (% / cycle)
+
+        days_remaining        float  – days until model EOL (SOH_TRAINING_EOL)
+        eol_years, eol_months int    – human breakdown of days_remaining
+        eol_date              date   – calendar date for model EOL
+
+        threshold_days        float  – days until user's eol_soh_pct is reached
+        threshold_years       int
+        threshold_months      int
+        threshold_date        date
+        threshold_already_crossed bool – SOH already ≤ eol_soh_pct right now
+        threshold_extrapolated    bool – eol_soh_pct < SOH_TRAINING_EOL (beyond model)
+
+        projections   list[dict]  – [{'date': date, 'soh': float}, …] for +1…+5 yr
     """
     if rul_cycles <= 0 or cycles_per_day <= 0:
         return None
 
     today = date.today()
 
-    # ── Normalise SOH to percentage (0–100) ───────────────────────────────────
+    # ── 1. Normalise SOH to percentage (0–100) ────────────────────────────────
     # WMI / sensor typically returns a 0–1 fraction; battery-report calculation
-    # already gives a percentage.  Values > 1.5 are treated as percentages.
+    # gives a percentage.  Values > 1.5 are treated as percentages already.
     if 0 < soh_raw <= 1.5:
         soh_pct = soh_raw * 100.0
     else:
         soh_pct = float(soh_raw)
     soh_pct = max(0.0, min(200.0, soh_pct))   # safety clamp
 
-    # ── Days / date when RUL is exhausted ────────────────────────────────────
-    days_remaining  = rul_cycles / cycles_per_day
-    years_r         = int(days_remaining // 365)
-    months_r        = int((days_remaining % 365) // 30)
-    low_health_date = today + timedelta(days=int(days_remaining))
+    # ── 2. Model EOL: days / date when RUL is exhausted ──────────────────────
+    days_remaining = rul_cycles / cycles_per_day
+    eol_years      = int(days_remaining // 365)
+    eol_months     = int((days_remaining % 365) // 30)
+    try:
+        eol_date = today + timedelta(days=int(days_remaining))
+    except OverflowError:
+        eol_date = date(9999, 12, 31)
 
-    # ── Linear degradation rate (pct per cycle) ───────────────────────────────
-    if soh_pct > EOL_SOH_PCT:
-        deg_per_cycle = (soh_pct - EOL_SOH_PCT) / rul_cycles
+    # ── 3. Degradation rate anchored to SOH_TRAINING_EOL (80 %) ─────────────
+    # This rate is NOT changed by eol_soh_pct – only the threshold section uses
+    # eol_soh_pct.  Changing the user threshold must not alter deg_per_cycle.
+    if soh_pct > SOH_TRAINING_EOL:
+        deg_per_cycle = (soh_pct - SOH_TRAINING_EOL) / rul_cycles
     else:
-        # Already at or below EOL – model degradation as 0 for projection display
-        deg_per_cycle = 0.0
+        deg_per_cycle = 0.0   # battery at or past model's EOL already
 
-    # ── 5-year annual projections ─────────────────────────────────────────────
+    # ── 4. User threshold: when SOH hits eol_soh_pct ─────────────────────────
+    threshold_already_crossed = False
+    threshold_extrapolated    = False
+
+    if soh_pct <= eol_soh_pct:
+        # SOH is already at or below the chosen threshold
+        threshold_already_crossed = True
+        threshold_days   = 0.0
+        threshold_years  = 0
+        threshold_months = 0
+        threshold_date   = today
+
+    elif deg_per_cycle <= 0:
+        # No usable degradation rate (battery already at model's EOL)
+        # Fall back to eol_date as the best available estimate
+        threshold_days   = days_remaining
+        threshold_years  = eol_years
+        threshold_months = eol_months
+        threshold_date   = eol_date
+
+    else:
+        # KEY FIX: interpolate (or extrapolate) using deg_per_cycle
+        # cycles_to_threshold = ΔS / (rate)
+        # ΔS = soh_pct − eol_soh_pct   (positive when eol_soh_pct < soh_pct)
+        cycles_to_threshold = (soh_pct - eol_soh_pct) / deg_per_cycle
+        threshold_days      = cycles_to_threshold / cycles_per_day
+        threshold_years     = int(threshold_days // 365)
+        threshold_months    = int((threshold_days % 365) // 30)
+        try:
+            threshold_date = today + timedelta(days=int(threshold_days))
+        except OverflowError:
+            threshold_date = date(9999, 12, 31)
+
+        # Flag if we are extrapolating beyond the model's trained domain
+        if eol_soh_pct < SOH_TRAINING_EOL:
+            threshold_extrapolated = True
+
+    # ── 5. 5-year annual projections ──────────────────────────────────────────
     projections = []
     for y in range(1, 6):
         try:
             yr_date = date(today.year + y, today.month, today.day)
         except ValueError:
-            # e.g. today is 29 Feb and target year is not a leap year
             yr_date = date(today.year + y, today.month, 28)
         cycles_elapsed = y * 365.25 * cycles_per_day
         proj_soh = max(0.0, soh_pct - cycles_elapsed * deg_per_cycle)
         projections.append({'date': yr_date, 'soh': proj_soh})
 
     return {
-        'days_remaining' : days_remaining,
-        'years'          : years_r,
-        'months'         : months_r,
-        'low_health_date': low_health_date,
-        'soh_pct'        : soh_pct,
-        'deg_per_cycle'  : deg_per_cycle,
-        'projections'    : projections,
+        'soh_pct'                 : soh_pct,
+        'deg_per_cycle'           : deg_per_cycle,
+        # — model EOL —
+        'days_remaining'          : days_remaining,
+        'eol_years'               : eol_years,
+        'eol_months'              : eol_months,
+        'eol_date'                : eol_date,
+        # — user threshold —
+        'threshold_days'          : threshold_days,
+        'threshold_years'         : threshold_years,
+        'threshold_months'        : threshold_months,
+        'threshold_date'          : threshold_date,
+        'threshold_already_crossed': threshold_already_crossed,
+        'threshold_extrapolated'  : threshold_extrapolated,
+        # — projections —
+        'projections'             : projections,
     }
 
 
@@ -376,23 +447,35 @@ def run_cli(args):
     if report.get('cycle_count') is not None:
         print('Cycle count:', report.get('cycle_count'))
 
-    # ── Time estimates (NEW) ──────────────────────────────────────────────────
-    soh_raw = vec[FEATURE_ORDER.index('SOH')]
-    cpd     = float(args.cpd)
-    est     = compute_time_estimates(pred, soh_raw, cpd)
+    # ── Time estimates ────────────────────────────────────────────────────────
+    soh_raw     = vec[FEATURE_ORDER.index('SOH')]
+    cpd         = float(args.cpd)
+    eol_soh_pct = float(args.eol)
+    est         = compute_time_estimates(pred, soh_raw, cpd, eol_soh_pct)
     if est:
         print(f"\n── Ước tính thời gian  (chu kỳ sạc/ngày = {cpd}) ───────────────")
-        print(f"  Số ngày còn lại      : {est['days_remaining']:,.0f} ngày  "
-              f"(≈ {est['years']} năm {est['months']} tháng)")
-        print(f"  Ngày SOH về ~80%     : {est['low_health_date'].strftime('%d/%m/%Y')}  "
-              f"(tháng {est['low_health_date'].strftime('%m/%Y')})")
-        print(f"  SOH hiện tại (quy đổi): {est['soh_pct']:.1f}%")
+        print(f"  SOH hiện tại         : {est['soh_pct']:.1f}%")
         print(f"  Tốc độ suy giảm      : {est['deg_per_cycle']:.4f}%/cycle")
+        print()
+        print(f"  [Kết thúc vòng đời model  — SOH ~{SOH_TRAINING_EOL:.0f}%]")
+        print(f"  Số ngày còn lại      : {est['days_remaining']:,.0f} ngày  "
+              f"(≈ {est['eol_years']} năm {est['eol_months']} tháng)")
+        print(f"  Ngày kết thúc        : {est['eol_date'].strftime('%d/%m/%Y')}")
+        print()
+        print(f"  [Ngưỡng cảnh báo sớm — SOH ~{eol_soh_pct:.0f}%]")
+        if est['threshold_already_crossed']:
+            print(f"  ⚠️  SOH đã ở mức ≤ {eol_soh_pct:.0f}% — ngưỡng đã qua rồi")
+        else:
+            note = ' (ngoài vùng dự đoán model)' if est['threshold_extrapolated'] else ''
+            print(f"  Thời gian còn lại    : {est['threshold_days']:,.0f} ngày  "
+                  f"(≈ {est['threshold_years']} năm {est['threshold_months']} tháng){note}")
+            print(f"  Ngày dự kiến         : {est['threshold_date'].strftime('%d/%m/%Y')}  "
+                  f"(tháng {est['threshold_date'].strftime('%m/%Y')})")
         print("\n  Dự báo SOH 5 năm tới:")
         for p in est['projections']:
-            bar_len  = int(p['soh'] / 5)
-            bar      = '█' * bar_len + '░' * (20 - bar_len)
-            flag     = '🟢' if p['soh'] >= 90 else ('🟡' if p['soh'] >= 80 else ('🟠' if p['soh'] >= 60 else '🔴'))
+            bar_len = int(p['soh'] / 5)
+            bar     = '█' * bar_len + '░' * (20 - bar_len)
+            flag    = '🟢' if p['soh'] >= 90 else ('🟡' if p['soh'] >= 80 else ('🟠' if p['soh'] >= 60 else '🔴'))
             print(f"    {p['date'].strftime('%d/%m/%Y')}  {bar}  {p['soh']:5.1f}%  {flag}")
     else:
         print("\n(Không đủ dữ liệu để ước tính thời gian)")
@@ -471,9 +554,9 @@ def run_gui(args):
     # Tab 1 – Time estimates
     # ══════════════════════════════════════════════════════════════════════════
 
-    # Cycles-per-day input row
+    # Row 1 – Cycles-per-day
     cpd_row = ttk.Frame(tab_time)
-    cpd_row.pack(fill='x', pady=(0, 6))
+    cpd_row.pack(fill='x', pady=(0, 4))
     ttk.Label(cpd_row, text='Chu kỳ sạc/ngày:', font=('Segoe UI', 10, 'bold')).pack(side='left')
     cpd_var = tk.DoubleVar(value=CYCLES_PER_DAY_DEFAULT)
     ttk.Spinbox(
@@ -486,26 +569,44 @@ def run_gui(args):
         foreground='#64748b', font=('Segoe UI', 8),
     ).pack(side='left')
 
-    ttk.Separator(tab_time, orient='horizontal').pack(fill='x', pady=(4, 10))
+    # Row 2 – Early-warning threshold (eol_soh_pct)
+    eol_row = ttk.Frame(tab_time)
+    eol_row.pack(fill='x', pady=(0, 4))
+    ttk.Label(eol_row, text='Ngưỡng cảnh báo sớm (SOH %):', font=('Segoe UI', 10, 'bold')).pack(side='left')
+    eol_soh_pct_var = tk.DoubleVar(value=EOL_SOH_PCT_DEFAULT)
+    ttk.Spinbox(
+        eol_row, from_=50.0, to=99.0, increment=5.0,
+        textvariable=eol_soh_pct_var, width=6, format='%.0f',
+    ).pack(side='left', padx=(6, 8))
+    ttk.Label(
+        eol_row,
+        text=(f'Mức SOH bạn coi là "tuổi thọ thấp".  '
+              f'Model EOL cố định = {SOH_TRAINING_EOL:.0f}% (trục tính tốc độ suy giảm)'),
+        foreground='#64748b', font=('Segoe UI', 8),
+    ).pack(side='left')
 
-    # Days remaining
-    row1 = ttk.Frame(tab_time)
-    row1.pack(fill='x', pady=(0, 6))
-    ttk.Label(row1, text='📅  Số ngày còn lại:', font=('Segoe UI', 10, 'bold')).pack(anchor='w')
-    days_var = tk.StringVar(value='—  (chưa dự đoán)')
-    ttk.Label(row1, textvariable=days_var, foreground='#0f766e',
+    ttk.Separator(tab_time, orient='horizontal').pack(fill='x', pady=(6, 10))
+
+    # Section A – Model EOL
+    rowA = ttk.Frame(tab_time)
+    rowA.pack(fill='x', pady=(0, 6))
+    ttk.Label(
+        rowA,
+        text=f'📅  Kết thúc vòng đời (SOH = {SOH_TRAINING_EOL:.0f}%  — điểm kết thúc của model):',
+        font=('Segoe UI', 10, 'bold'),
+    ).pack(anchor='w')
+    eol_days_var = tk.StringVar(value='—  (chưa dự đoán)')
+    ttk.Label(rowA, textvariable=eol_days_var, foreground='#0f766e',
               font=('Segoe UI', 11)).pack(anchor='w', padx=14, pady=(2, 0))
 
-    # Low health date
-    row2 = ttk.Frame(tab_time)
-    row2.pack(fill='x', pady=(0, 6))
-    ttk.Label(
-        row2,
-        text=f'🔴  Thời điểm tuổi thọ thấp (~{EOL_SOH_PCT:.0f}% SOH):',
-        font=('Segoe UI', 10, 'bold')
-    ).pack(anchor='w')
-    low_health_var = tk.StringVar(value='—  (chưa dự đoán)')
-    ttk.Label(row2, textvariable=low_health_var, foreground='#b45309',
+    # Section B – User threshold
+    rowB = ttk.Frame(tab_time)
+    rowB.pack(fill='x', pady=(0, 6))
+    threshold_title_var = tk.StringVar(value=f'🔴  Thời điểm SOH xuống còn {EOL_SOH_PCT_DEFAULT:.0f}% (cảnh báo sớm):')
+    ttk.Label(rowB, textvariable=threshold_title_var,
+              font=('Segoe UI', 10, 'bold')).pack(anchor='w')
+    threshold_var = tk.StringVar(value='—  (chưa dự đoán)')
+    ttk.Label(rowB, textvariable=threshold_var, foreground='#b45309',
               font=('Segoe UI', 11, 'bold')).pack(anchor='w', padx=14, pady=(2, 0))
 
     ttk.Separator(tab_time, orient='horizontal').pack(fill='x', pady=(6, 10))
@@ -537,8 +638,9 @@ def run_gui(args):
     ttk.Label(
         tab_time,
         text=(
-            'ℹ️  Mô hình suy giảm tuyến tính (SOH giảm đều theo số cycle).\n'
-            '    Tuổi thọ thực tế có thể thấp hơn nếu pin suy giảm nhanh hơn ở giai đoạn cuối.'
+            f'ℹ️  Tốc độ suy giảm được hiệu chỉnh dựa trên điểm EOL của model (SOH = {SOH_TRAINING_EOL:.0f}%).\n'
+            f'    Ngưỡng cảnh báo sớm chỉ thay đổi MỐC THỜI GIAN, không thay đổi tốc độ suy giảm.\n'
+            f'    Tuổi thọ thực tế có thể thấp hơn nếu pin suy giảm nhanh hơn ở giai đoạn cuối.'
         ),
         foreground='#64748b', font=('Segoe UI', 8), justify='left',
     ).pack(anchor='w', pady=(8, 0))
@@ -568,9 +670,9 @@ def run_gui(args):
     # ══════════════════════════════════════════════════════════════════════════
 
     def refresh_time_display(*_):
-        """Read last_state + cpd_var and repopulate Tab 1 widgets.
-        Called after every prediction AND whenever the user changes cycles/day.
-        The *_ absorbs the extra args passed by tkinter's trace mechanism.
+        """Read last_state + cpd_var + eol_soh_pct_var → repopulate Tab 1 widgets.
+        Called after every prediction AND whenever either spinbox changes.
+        *_ absorbs extra args passed by tkinter's trace mechanism.
         """
         pred    = last_state.get('pred')
         soh_raw = last_state.get('soh_raw')
@@ -584,29 +686,46 @@ def run_gui(args):
         except Exception:
             cpd = CYCLES_PER_DAY_DEFAULT
 
-        est = compute_time_estimates(pred, soh_raw, cpd)
+        try:
+            eol_pct = float(eol_soh_pct_var.get())
+            if not (1.0 <= eol_pct <= 100.0):
+                eol_pct = EOL_SOH_PCT_DEFAULT
+        except Exception:
+            eol_pct = EOL_SOH_PCT_DEFAULT
+
+        # Update the section-B title to reflect current spinbox value
+        threshold_title_var.set(
+            f'🔴  Thời điểm SOH xuống còn {eol_pct:.0f}% (cảnh báo sớm):'
+        )
+
+        est = compute_time_estimates(pred, soh_raw, cpd, eol_pct)
 
         if est is None:
-            days_var.set('Không đủ dữ liệu để tính')
-            low_health_var.set('—')
+            eol_days_var.set('Không đủ dữ liệu để tính')
+            threshold_var.set('—')
             for item in proj_tree.get_children():
                 proj_tree.delete(item)
             return
 
-        # ── Days remaining ────────────────────────────────────────────────────
-        days_var.set(
+        # ── Section A: Model EOL ──────────────────────────────────────────────
+        eol_days_var.set(
             f"{est['days_remaining']:,.0f} ngày  "
-            f"(≈ {est['years']} năm {est['months']} tháng)  "
-            f"—  đến ngày {est['low_health_date'].strftime('%d/%m/%Y')}"
+            f"(≈ {est['eol_years']} năm {est['eol_months']} tháng)  "
+            f"—  đến ngày {est['eol_date'].strftime('%d/%m/%Y')}"
         )
 
-        # ── Low-health date ───────────────────────────────────────────────────
-        if est['soh_pct'] <= EOL_SOH_PCT:
-            low_health_var.set(f'Pin đã ở mức tuổi thọ thấp (SOH ≤ {EOL_SOH_PCT:.0f}%)')
+        # ── Section B: User threshold ─────────────────────────────────────────
+        if est['threshold_already_crossed']:
+            threshold_var.set(
+                f'⚠️  SOH hiện tại đã ≤ {eol_pct:.0f}% — ngưỡng cảnh báo đã qua rồi'
+            )
         else:
-            low_health_var.set(
-                f"Dự kiến: Tháng {est['low_health_date'].strftime('%m/%Y')}  "
-                f"({est['years']} năm {est['months']} tháng nữa)"
+            extra_note = '  ⚠️ (ngoài vùng model, dự đoán kém chính xác hơn)' \
+                         if est['threshold_extrapolated'] else ''
+            threshold_var.set(
+                f"Dự kiến: Tháng {est['threshold_date'].strftime('%m/%Y')}  "
+                f"({est['threshold_years']} năm {est['threshold_months']} tháng nữa)"
+                f"{extra_note}"
             )
 
         # ── 5-year table ──────────────────────────────────────────────────────
@@ -631,8 +750,9 @@ def run_gui(args):
                 f'{emoji}  {label}',
             ))
 
-    # Auto-refresh time display when user changes cycles/day
+    # Auto-refresh whenever either spinbox changes
     cpd_var.trace_add('write', refresh_time_display)
+    eol_soh_pct_var.trace_add('write', refresh_time_display)
 
     # ══════════════════════════════════════════════════════════════════════════
     # on_result  (called from background thread via gui_thread_worker)
@@ -742,6 +862,8 @@ def main():
                    help='Seconds between WMI samples')
     p.add_argument('--cpd',      type=float, default=CYCLES_PER_DAY_DEFAULT,
                    help='Cycles per day (CLI time-estimate only; GUI has a live spinbox)')
+    p.add_argument('--eol',      type=float, default=EOL_SOH_PCT_DEFAULT,
+                   help=f'Early-warning SOH threshold %% (default {EOL_SOH_PCT_DEFAULT:.0f}; GUI has a live spinbox)')
     args = p.parse_args()
 
     if args.cli:
