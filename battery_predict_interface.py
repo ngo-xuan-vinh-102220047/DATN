@@ -5,23 +5,23 @@ Loads `extra_trees_selected_features_shrink100.joblib` (preferred) or falls back
 `battery_cycle_level_features.csv`. Provides CLI mode and a minimal Tkinter
 GUI that runs prediction in a background thread (with pythoncom init).
 
-NEW in this version – Time-based estimates
-------------------------------------------
+NEW in this version - Time-based estimates
+-----------------------------------------
 Converts the raw cycle prediction into three human-readable outputs:
-  1. Số ngày còn lại + ngày kết thúc (days remaining + end date)
-  2. Tháng/năm dự kiến pin xuống tuổi thọ thấp (~80 % SOH)
-  3. Bảng dự báo SOH cho 5 năm tới (annual projections)
+    1. Remaining days + end date
+    2. Estimated month/year when the battery reaches a low-health threshold
+    3. 5-year SOH projection table
 
-The conversion key is `cycles_per_day`: how many full charge–discharge cycles the
-user performs per day on average.  Typical values:
-    0.3  – light user (charge every 3 days)
-    0.5  – moderate  (charge every 2 days)     ← default
-    1.0  – daily charger
-    1.5  – heavy / always plugged in + drain
+The conversion key is `cycles_per_day`: how many full charge-discharge cycles the
+user performs per day on average. Typical values:
+        0.3  - light user (charge every 3 days)
+        0.5  - moderate  (charge every 2 days)     <- default
+        1.0  - daily charger
+        1.5  - heavy / always plugged in + drain
 
 Usage (CLI):
-  python battery_predict_interface_shrink100.py --cli --samples 8 --interval 1.5
-  python battery_predict_interface_shrink100.py --cli --cpd 0.7
+    python battery_predict_interface_eng.py --cli --samples 8 --interval 1.5
+    python battery_predict_interface_eng.py --cli --cpd 0.7
 """
 import argparse
 import math
@@ -32,12 +32,12 @@ import time
 from collections import defaultdict
 from datetime import date, timedelta          # ← for time estimates
 
-BASE_DIR = os.path.dirname(__file__)
-MODELS_DIR = os.path.join(BASE_DIR, "CX2_outputs_full", "06_model_benchmarks", "models")
-PREFERRED_MODEL = os.path.join(MODELS_DIR, "extra_trees_selected_features_shrink50.joblib")
-ALT_MODEL       = os.path.join(MODELS_DIR, "extra_trees_selected_features.joblib")
-ALT_MODEL_2     = os.path.join(MODELS_DIR, "extra_trees.joblib")
-FALLBACK_CSV    = os.path.join(BASE_DIR,   "battery_cycle_level_features.csv")
+# Thư mục chứa file .py hiện tại (dùng abspath để tránh vấn đề relative path khi gọi từ thư mục khác)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Tất cả file liên quan đặt cùng thư mục với file .py
+MODEL_FILE   = "extra_trees_selected_features_shrink50.joblib"
+FALLBACK_CSV = os.path.join(BASE_DIR, "battery_cycle_level_features.csv")
 
 # 18 features order (as used in the project)
 FEATURE_ORDER = [
@@ -65,21 +65,40 @@ FEATURE_ORDER = [
 CYCLES_PER_DAY_DEFAULT = 0.5    # moderate laptop user: one full cycle every 2 days
 
 # ─── SOH thresholds ───────────────────────────────────────────────────────────
-# SOH_TRAINING_EOL : the SOH level the model was trained to predict *until*.
-#   The model's RUL output = "cycles remaining until battery SOH hits this value."
-#   This calibrates deg_per_cycle and MUST NOT be changed by the user at runtime.
+# SOH_TRAINING_EOL: the SOH level the model was trained to predict until.
+# The model's RUL output = "cycles remaining until battery SOH hits this value."
+# This calibrates deg_per_cycle and MUST NOT be changed by the user at runtime.
 SOH_TRAINING_EOL       = 80.0   # industry-standard training EOL (80 % SOH)
 
-# EOL_SOH_PCT_DEFAULT : the user-facing "low health" warning threshold.
-#   Defaults to 90 % so the "low health date" appears EARLIER than model EOL.
-#   The user can change this interactively via the GUI spinbox.
-EOL_SOH_PCT_DEFAULT    = 90.0
+# Laptop profile -> low-health threshold mapping.
+LAPTOP_PROFILE_THRESHOLDS = {
+    'Gaming': 70.0,
+    'Office': 50.0,
+    'PC Alternate': 40.0,
+}
+DEFAULT_LAPTOP_PROFILE = 'Office'
+
+
+def resolve_profile_threshold(profile_name):
+    return LAPTOP_PROFILE_THRESHOLDS.get(profile_name, LAPTOP_PROFILE_THRESHOLDS[DEFAULT_LAPTOP_PROFILE])
 
 # ─── Optional dependency guards ──────────────────────────────────────────────
 try:
     import joblib
 except Exception:
     joblib = None
+
+try:
+    import pandas as pd
+except Exception:
+    pd = None
+
+try:
+    import sklearn                                   # needed at unpickle time
+    _SKLEARN_VERSION = getattr(sklearn, '__version__', 'unknown')
+except Exception:
+    sklearn = None
+    _SKLEARN_VERSION = None
 
 try:
     import wmi
@@ -91,6 +110,24 @@ try:
 except Exception:
     pythoncom = None
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# Resource loading and helper functions
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def resource_path(relative_path):
+    """Trả về đường dẫn tuyệt đối đến file resource.
+    - Khi chạy từ exe (PyInstaller): tìm trong sys._MEIPASS (temp folder của exe)
+    - Khi chạy script thông thường : tìm cùng thư mục với file .py (BASE_DIR)
+      KHÔNG dùng os.path.abspath('.') vì đó là thư mục terminal đang mở,
+      có thể khác thư mục chứa .py khi gọi từ nơi khác.
+    """
+    try:
+        base_path = sys._MEIPASS          # frozen exe
+    except AttributeError:
+        base_path = BASE_DIR              # plain script — cùng thư mục với file .py
+    return os.path.join(base_path, relative_path)
+
+MODEL_PATH = resource_path(MODEL_FILE)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Original helper functions (unchanged)
@@ -114,29 +151,119 @@ def parse_battery_report(path):
     return out
 
 
+
+# WMI raw property → (normalized bucket key, unit-conversion multiplier)
+# Keys must match the *base* names used in FEATURE_ORDER (without the _max/_mean/… suffix)
+# so that build_input_vector's resolve() can find them.
+_WMI_FIELD_MAP = [
+    # BatteryStatus (root\wmi)
+    ('Voltage',            'VoltageV',                           1.0 / 1000.0),  # mV → V
+    ('Current',            'CurrentmA',                          None),           # mA; abs() applied below
+    ('RemainingCapacity',  'Discharge_CapacitymAh',              1.0),            # mWh (model trained on this scale)
+    # DischargeRate (mW instantaneous power) is intentionally NOT mapped to
+    # Discharge_EnergymWh (mWh per cycle): the units and semantics are incompatible.
+    # When plugged in, DischargeRate = 0 and the fallback CSV provides correct values.
+    # When unplugged, live mW readings (~30,000) are misread by the model as cycle
+    # energy → wildly wrong RUL.  Always use CSV fallback for this feature group.
+    # BatteryFullChargedCapacity / Win32_Battery
+    ('FullChargedCapacity','charge_discharge_capacity_peak_mAh', 1.0),            # mWh
+    ('FullChargeCapacity', 'charge_discharge_capacity_peak_mAh', 1.0),            # mWh (Win32_Battery spelling)
+]
+
+
+def _apply_wmi_field_map(src_obj, dest_dict, overwrite=True):
+    """Copy & convert properties from a WMI row into dest_dict using _WMI_FIELD_MAP."""
+    for wmi_prop, norm_key, scale in _WMI_FIELD_MAP:
+        if not overwrite and norm_key in dest_dict:
+            continue
+        try:
+            val = getattr(src_obj, wmi_prop, None)
+            if val is None:
+                continue
+            fval = float(val)
+            if scale is not None:
+                fval *= scale
+            else:
+                fval = abs(fval)   # CurrentmA: abs so discharge reads positive
+            dest_dict[norm_key] = fval
+        except Exception:
+            pass
+
+
 def collect_wmi_samples(n=8, interval=1.0):
+    """Collect WMI battery readings and store them with *normalized* keys so that
+    build_input_vector's resolve() can look them up directly.
+
+    Source priority per sample:
+      1. BatteryStatus      (root\\wmi)  – real-time V / mA / remaining capacity
+      2. MonitoringBattery  (root\\wmi)  – legacy fallback
+      3. BatteryFullChargedCapacity (root\\wmi) – full / peak capacity
+      4. Win32_Battery      (root\\cimv2) – fallback for peak capacity
+    """
     samples = []
     if wmi is None:
         return samples
     try:
-        c = wmi.WMI(namespace="root\\wmi")
-        for _ in range(n):
-            try:
-                rows = c.MonitoringBattery() if hasattr(c, 'MonitoringBattery') else []
-            except Exception:
-                rows = []
-            if rows:
-                r = rows[0]
-                d = {}
-                for prop in r.properties:
-                    try:
-                        d[prop] = getattr(r, prop)
-                    except Exception:
-                        d[prop] = None
-                samples.append(d)
-            time.sleep(interval)
+        c_wmi  = wmi.WMI(namespace="root\\wmi")
+        c_cim2 = wmi.WMI(namespace="root\\cimv2")
     except Exception:
         return []
+
+    for _ in range(n):
+        d = {}
+
+        # ── 1. BatteryStatus (most reliable real-time source) ──────────────────
+        try:
+            rows = c_wmi.BatteryStatus()
+            if rows:
+                _apply_wmi_field_map(rows[0], d, overwrite=True)
+                # Detect charging state: charging current ≠ discharge current.
+                # If the charger is plugged in, WMI Current reflects charge current
+                # (typically 2000+ mA), which the model has never seen as a discharge
+                # feature. Zero it out so build_input_vector falls back to CSV data.
+                try:
+                    is_charging = bool(getattr(rows[0], 'Charging', False)) or \
+                                  bool(getattr(rows[0], 'PowerOnline', False))
+                    d['_is_charging'] = is_charging
+                    if is_charging and 'CurrentmA' in d:
+                        d['CurrentmA'] = 0.0
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        # ── 2. MonitoringBattery fallback (if BatteryStatus gave nothing) ──────
+        if not any(k in d for k in ('VoltageV', 'CurrentmA', 'Discharge_CapacitymAh')):
+            try:
+                if hasattr(c_wmi, 'MonitoringBattery'):
+                    rows = c_wmi.MonitoringBattery()
+                    if rows:
+                        _apply_wmi_field_map(rows[0], d, overwrite=False)
+            except Exception:
+                pass
+
+        # ── 3. BatteryFullChargedCapacity → peak capacity ─────────────────────
+        if 'charge_discharge_capacity_peak_mAh' not in d:
+            try:
+                rows = c_wmi.BatteryFullChargedCapacity()
+                if rows:
+                    _apply_wmi_field_map(rows[0], d, overwrite=False)
+            except Exception:
+                pass
+
+        # ── 4. Win32_Battery fallback for peak capacity ────────────────────────
+        if 'charge_discharge_capacity_peak_mAh' not in d:
+            try:
+                rows = c_cim2.Win32_Battery()
+                if rows:
+                    _apply_wmi_field_map(rows[0], d, overwrite=False)
+            except Exception:
+                pass
+
+        if d:
+            samples.append(d)
+        time.sleep(interval)
+
     return samples
 
 
@@ -168,7 +295,9 @@ def compute_stat(vals, stat):
 
 
 def build_input_vector(report, samples, fallback_row):
-    buckets = defaultdict(list)
+    live_buckets = defaultdict(list)
+    fb_buckets = defaultdict(list)
+
     for s in (samples or []):
         if not isinstance(s, dict):
             continue
@@ -176,24 +305,45 @@ def build_input_vector(report, samples, fallback_row):
             try:
                 if v is None:
                     continue
-                buckets[k].append(float(v))
+                live_buckets[k].append(float(v))
             except Exception:
                 continue
 
     if fallback_row:
         for k, v in fallback_row.items():
             try:
-                buckets[k].append(float(v))
+                fb_buckets[k].append(float(v))
             except Exception:
                 pass
 
     def resolve(name):
-        if name in buckets:
-            return buckets[name]
-        alt = name.replace('Discharge_CapacitymAh', 'Discharge_CapacitymAh')
-        if alt in buckets:
-            return buckets[alt]
+        if name in live_buckets:
+            return live_buckets[name]
+        # Alias map: feature base name → possible raw WMI property name (backward compat).
+        # This covers the case where old-style raw WMI names were stored in buckets
+        # (e.g. if another code path populated them without normalization).
+        _ALIASES = {
+            'VoltageV':              'Voltage',
+            'CurrentmA':             'Current',
+            'Discharge_CapacitymAh': 'RemainingCapacity',
+            'Discharge_EnergymWh':   'DischargeRate',
+        }
+        alt = _ALIASES.get(name)
+        if alt and alt in live_buckets:
+            return live_buckets[alt]
         return []
+
+    def fallback_vals(feature_name):
+        return fb_buckets.get(feature_name, [])
+
+    def has_signal(vals):
+        vals = [v for v in vals if v is not None]
+        if not vals:
+            return False
+        try:
+            return any(abs(float(v)) > 1e-9 for v in vals)
+        except Exception:
+            return False
 
     vec = []
     for feat in FEATURE_ORDER:
@@ -208,53 +358,119 @@ def build_input_vector(report, samples, fallback_row):
                     soh = 0.0
             else:
                 for k in ('SOH', 'StateOfHealth'):
-                    if k in buckets and buckets[k]:
-                        soh = compute_stat(buckets[k], 'mean')
+                    if k in live_buckets and has_signal(live_buckets[k]):
+                        soh = compute_stat(live_buckets[k], 'mean')
                         break
+            if soh == 0.0 and has_signal(fallback_vals('SOH')):
+                soh = compute_stat(fallback_vals('SOH'), 'mean')
             vec.append(float(soh))
             continue
 
         if feat == 'charge_discharge_capacity_peak_mAh':
             v = 0.0
             for k in ('charge_discharge_capacity_peak_mAh', 'peak_mAh'):
-                if k in buckets and buckets[k]:
-                    v = compute_stat(buckets[k], 'max')
+                if k in live_buckets and has_signal(live_buckets[k]):
+                    v = compute_stat(live_buckets[k], 'max')
                     break
+            if v == 0.0 and has_signal(fallback_vals(feat)):
+                v = compute_stat(fallback_vals(feat), 'mean')
             vec.append(float(v))
             continue
+
+        # If the full feature column exists in fallback data, use it as baseline
+        # when live WMI values are absent/zero.
+        fb_exact = fallback_vals(feat)
 
         if '_' in feat:
             base, stat = feat.rsplit('_', 1)
             vals = resolve(base) or []
-            vec.append(float(compute_stat(vals, stat)))
+            if has_signal(vals):
+                vec.append(float(compute_stat(vals, stat)))
+            elif has_signal(fb_exact):
+                vec.append(float(compute_stat(fb_exact, 'mean')))
+            else:
+                vec.append(float(compute_stat(vals, stat)))
             continue
 
         vals = resolve(feat)
-        vec.append(float(compute_stat(vals, 'mean')))
+        if has_signal(vals):
+            vec.append(float(compute_stat(vals, 'mean')))
+        elif has_signal(fb_exact):
+            vec.append(float(compute_stat(fb_exact, 'mean')))
+        else:
+            vec.append(float(compute_stat(vals, 'mean')))
 
     return vec
 
 
 def load_prediction_model():
+    """Nạp model theo thứ tự ưu tiên:
+    1. MODEL_PATH  — file .joblib cùng thư mục (hoặc bundle trong exe)   ← ưu tiên
+    2. Fallback    — train nhanh từ FALLBACK_CSV nếu thiếu .joblib        ← dự phòng
+    """
+    # ── Kiểm tra dependencies bắt buộc ───────────────────────────────────────
     if joblib is None:
-        raise RuntimeError('joblib not available')
-    if os.path.exists(PREFERRED_MODEL):
-        return joblib.load(PREFERRED_MODEL), PREFERRED_MODEL
-    if os.path.exists(ALT_MODEL):
-        return joblib.load(ALT_MODEL), ALT_MODEL
-    if os.path.exists(ALT_MODEL_2):
-        return joblib.load(ALT_MODEL_2), ALT_MODEL_2
-    try:
-        import pandas as pd
-        from sklearn.ensemble import ExtraTreesRegressor
-    except Exception:
-        raise RuntimeError('No model found and pandas/sklearn not available to train fallback')
+        raise RuntimeError(
+            'Thư viện joblib không khả dụng.\n'
+            'Cài đặt: pip install joblib scikit-learn pandas'
+        )
+    if pd is None:
+        raise RuntimeError(
+            'Thư viện pandas không khả dụng.\n'
+            'Cài đặt: pip install pandas'
+        )
+    if sklearn is None:
+        raise RuntimeError(
+            'Thư viện scikit-learn không khả dụng (cần để unpickle model).\n'
+            'Cài đặt: pip install scikit-learn'
+        )
+
+    # ── Ưu tiên 1: file .joblib cùng thư mục / bundle trong exe ─────────────
+    if os.path.exists(MODEL_PATH):
+        import warnings
+        try:
+            with warnings.catch_warnings():
+                # Bỏ qua cảnh báo version mismatch của sklearn — model vẫn chạy được
+                warnings.filterwarnings('ignore')
+                try:
+                    from sklearn.exceptions import InconsistentVersionWarning
+                    warnings.filterwarnings('ignore', category=InconsistentVersionWarning)
+                except ImportError:
+                    pass
+                model = joblib.load(MODEL_PATH)
+            return model, MODEL_PATH
+        except ModuleNotFoundError as e:
+            raise RuntimeError(
+                f'Thiếu thư viện khi giải nén model: {e}\n'
+                f'Model yêu cầu: scikit-learn (hiện tại: {_SKLEARN_VERSION})\n'
+                f'Thử: pip install -U scikit-learn'
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f'Không load được file model: {MODEL_PATH}\n'
+                f'Lỗi: {e}\n'
+                f'sklearn hiện tại: {_SKLEARN_VERSION}\n'
+                f'Thử: pip install -U scikit-learn joblib'
+            )
+
+    # ── Ưu tiên 2 (dự phòng): train từ CSV nếu không tìm thấy .joblib ───────
     if not os.path.exists(FALLBACK_CSV):
-        raise FileNotFoundError('No model and no fallback CSV')
+        raise FileNotFoundError(
+            f'Không tìm thấy model lẫn CSV dự phòng.\n'
+            f'Cần có: {MODEL_PATH}\n'
+            f'Hoặc:   {FALLBACK_CSV}'
+        )
+    from sklearn.ensemble import ExtraTreesRegressor
     df = pd.read_csv(FALLBACK_CSV)
     if 'RUL_cycle' not in df.columns:
-        raise RuntimeError('Fallback CSV missing target column RUL_cycle')
-    X = df[[c for c in df.columns if c != 'RUL_cycle']]
+        raise RuntimeError('Fallback CSV thiếu cột mục tiêu RUL_cycle')
+    feature_cols = [c for c in FEATURE_ORDER if c in df.columns and c != 'RUL_cycle']
+    if len(feature_cols) != len(FEATURE_ORDER):
+        missing = [c for c in FEATURE_ORDER if c not in df.columns]
+        raise RuntimeError(f'Fallback CSV thiếu cột feature: {missing}')
+    X = df[feature_cols].apply(pd.to_numeric, errors='coerce')
+    if X.isnull().any().any():
+        raise RuntimeError('Fallback CSV chứa giá trị không phải số trong cột feature')
     y = df['RUL_cycle']
     model = ExtraTreesRegressor(n_estimators=100, random_state=42)
     model.fit(X, y)
@@ -262,25 +478,34 @@ def load_prediction_model():
 
 
 def predict_from_environment(report_path='battery-report.html', samples=8, interval=1.5):
-    report = parse_battery_report(report_path)
+    if pd is None:
+        raise RuntimeError('pandas không khả dụng. Cài: pip install pandas')
+
+    report       = parse_battery_report(report_path)
     samples_list = collect_wmi_samples(samples, interval)
-    fallback = None
-    if not samples_list:
-        fallback = read_fallback_csv()
-    vec   = build_input_vector(report, samples_list, fallback)
-    model, src = load_prediction_model()
-    import numpy as np
-    arr = np.array(vec, dtype=float).reshape(1, -1)
-    y   = model.predict(arr)
+    fallback     = read_fallback_csv()
+    vec          = build_input_vector(report, samples_list, fallback)
+    model, src   = load_prediction_model()
+    arr          = pd.DataFrame([vec], columns=FEATURE_ORDER)
+    y            = model.predict(arr)
+    report['_is_charging'] = any(s.get('_is_charging', False) for s in samples_list)
     return float(y[0]), vec, src, report
 
 
-def gui_thread_worker(report_path, samples, interval, callback):
+def gui_thread_worker(report_path, samples, interval, root_ref, callback, error_callback):
+    """Run prediction in background thread, then schedule UI update on main thread via root.after().
+    Calling Tkinter directly from a non-main thread is NOT safe on Windows and will crash the process.
+    """
     if pythoncom is not None:
         pythoncom.CoInitialize()
     try:
         pred, vec, src, report = predict_from_environment(report_path, samples, interval)
-        callback(pred, vec, src, report)
+        root_ref.after(0, callback, pred, vec, src, report)
+    except Exception as exc:
+        import traceback
+        tb_str = traceback.format_exc()
+        # Pass both the short message and the full traceback to the GUI error handler
+        root_ref.after(0, error_callback, exc, tb_str)
     finally:
         if pythoncom is not None:
             try:
@@ -294,7 +519,7 @@ def gui_thread_worker(report_path, samples, interval, callback):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def compute_time_estimates(rul_cycles, soh_raw, cycles_per_day=CYCLES_PER_DAY_DEFAULT,
-                           eol_soh_pct=EOL_SOH_PCT_DEFAULT):
+                           eol_soh_pct=resolve_profile_threshold(DEFAULT_LAPTOP_PROFILE)):
     """Convert a cycle-based RUL prediction into two distinct time-based outputs.
 
     Two separate concepts are kept strictly apart
@@ -446,39 +671,45 @@ def run_cli(args):
     print('Model source:', src)
     if report.get('cycle_count') is not None:
         print('Cycle count:', report.get('cycle_count'))
+    if report.get('_is_charging', False):
+        print(
+            '\n⚠️  CHARGER DETECTED: Prediction was made while the charger was plugged in.\n'
+            '    Charging current ≠ discharge current — results may be inconsistent.\n'
+            '    Unplug the charger and re-run for best accuracy.'
+        )
 
     # ── Time estimates ────────────────────────────────────────────────────────
     soh_raw     = vec[FEATURE_ORDER.index('SOH')]
     cpd         = float(args.cpd)
-    eol_soh_pct = float(args.eol)
+    eol_soh_pct = resolve_profile_threshold(args.profile)
     est         = compute_time_estimates(pred, soh_raw, cpd, eol_soh_pct)
     if est:
-        print(f"\n── Ước tính thời gian  (chu kỳ sạc/ngày = {cpd}) ───────────────")
-        print(f"  SOH hiện tại         : {est['soh_pct']:.1f}%")
-        print(f"  Tốc độ suy giảm      : {est['deg_per_cycle']:.4f}%/cycle")
+        print(f"\n── Time estimate (cycles per day = {cpd}) ───────────────")
+        print(f"  Current SOH         : {est['soh_pct']:.1f}%")
+        print(f"  Degradation rate    : {est['deg_per_cycle']:.4f}%/cycle")
         print()
-        print(f"  [Kết thúc vòng đời model  — SOH ~{SOH_TRAINING_EOL:.0f}%]")
-        print(f"  Số ngày còn lại      : {est['days_remaining']:,.0f} ngày  "
-              f"(≈ {est['eol_years']} năm {est['eol_months']} tháng)")
-        print(f"  Ngày kết thúc        : {est['eol_date'].strftime('%d/%m/%Y')}")
+        print(f"  [Model end of life - SOH ~{SOH_TRAINING_EOL:.0f}%]")
+        print(f"  Remaining days      : {est['days_remaining']:,.0f} days  "
+              f"(≈ {est['eol_years']} years {est['eol_months']} months)")
+        print(f"  End date            : {est['eol_date'].strftime('%d/%m/%Y')}")
         print()
-        print(f"  [Ngưỡng cảnh báo sớm — SOH ~{eol_soh_pct:.0f}%]")
+        print(f"  [Early warning threshold - SOH ~{eol_soh_pct:.0f}%]")
         if est['threshold_already_crossed']:
-            print(f"  ⚠️  SOH đã ở mức ≤ {eol_soh_pct:.0f}% — ngưỡng đã qua rồi")
+            print(f"  ⚠️  SOH is already <= {eol_soh_pct:.0f}% - the threshold has passed")
         else:
-            note = ' (ngoài vùng dự đoán model)' if est['threshold_extrapolated'] else ''
-            print(f"  Thời gian còn lại    : {est['threshold_days']:,.0f} ngày  "
-                  f"(≈ {est['threshold_years']} năm {est['threshold_months']} tháng){note}")
-            print(f"  Ngày dự kiến         : {est['threshold_date'].strftime('%d/%m/%Y')}  "
-                  f"(tháng {est['threshold_date'].strftime('%m/%Y')})")
-        print("\n  Dự báo SOH 5 năm tới:")
+            note = ' (outside model range)' if est['threshold_extrapolated'] else ''
+            print(f"  Time remaining      : {est['threshold_days']:,.0f} days  "
+                  f"(≈ {est['threshold_years']} years {est['threshold_months']} months){note}")
+            print(f"  Estimated date      : {est['threshold_date'].strftime('%d/%m/%Y')}  "
+                  f"(month {est['threshold_date'].strftime('%m/%Y')})")
+        print("\n  5-year SOH projection:")
         for p in est['projections']:
             bar_len = int(p['soh'] / 5)
             bar     = '█' * bar_len + '░' * (20 - bar_len)
             flag    = '🟢' if p['soh'] >= 90 else ('🟡' if p['soh'] >= 80 else ('🟠' if p['soh'] >= 60 else '🔴'))
             print(f"    {p['date'].strftime('%d/%m/%Y')}  {bar}  {p['soh']:5.1f}%  {flag}")
     else:
-        print("\n(Không đủ dữ liệu để ước tính thời gian)")
+        print("\n(Not enough data to estimate time)")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -499,7 +730,7 @@ def run_gui(args):
 
     # ── Root window ───────────────────────────────────────────────────────────
     root = tk.Tk()
-    root.title('Dự đoán tuổi thọ pin')
+    root.title('Battery Life Prediction')
     root.geometry('860x840')
     pad = 12
     container = ttk.Frame(root, padding=pad)
@@ -510,7 +741,7 @@ def run_gui(args):
     top.pack(fill='x', pady=(0, 8))
 
     ttk.Label(
-        top, text='Kết quả dự đoán tuổi thọ pin laptop',
+        top, text='Laptop battery life prediction results',
         font=('Segoe UI', 14, 'bold')
     ).pack(anchor='w')
 
@@ -518,7 +749,7 @@ def run_gui(args):
     pred_var = tk.StringVar(value='(idle)')
     tk.Label(top, textvariable=pred_var, font=big_font, fg='#0f766e').pack(anchor='w', pady=(6, 2))
 
-    src_var = tk.StringVar(value='Nguồn model: -')
+    src_var = tk.StringVar(value='Model source: -')
     ttk.Label(top, textvariable=src_var, foreground='#475569').pack(anchor='w')
 
     badges_frame = ttk.Frame(top)
@@ -536,6 +767,10 @@ def run_gui(args):
     red_lbl     = tk.Label(red_warning, text='', bg='#fee2e2', anchor='w', justify='left')
     red_lbl.pack(anchor='w', padx=8, pady=6)
 
+    orange_warning = tk.Frame(warn_frame, bg='#ffedd5', bd=1, relief='solid')
+    orange_lbl     = tk.Label(orange_warning, text='', bg='#ffedd5', anchor='w', justify='left')
+    orange_lbl.pack(anchor='w', padx=8, pady=6)
+
     yellow_warning = tk.Frame(warn_frame, bg='#fef3c7', bd=1, relief='solid')
     yellow_lbl     = tk.Label(yellow_warning, text='', bg='#fef3c7', anchor='w', justify='left')
     yellow_lbl.pack(anchor='w', padx=8, pady=6)
@@ -545,10 +780,10 @@ def run_gui(args):
     nb.pack(fill='both', expand=True, pady=(4, 0))
 
     tab_time = ttk.Frame(nb, padding=10)
-    nb.add(tab_time, text='⏱  Ước tính thời gian')
+    nb.add(tab_time, text='⏱  Time estimate')
 
     tab_feat = ttk.Frame(nb, padding=8)
-    nb.add(tab_feat, text='📊  Thông số đầu vào')
+    nb.add(tab_feat, text='📊  Input features')
 
     # ══════════════════════════════════════════════════════════════════════════
     # Tab 1 – Time estimates
@@ -557,7 +792,7 @@ def run_gui(args):
     # Row 1 – Cycles-per-day
     cpd_row = ttk.Frame(tab_time)
     cpd_row.pack(fill='x', pady=(0, 4))
-    ttk.Label(cpd_row, text='Chu kỳ sạc/ngày:', font=('Segoe UI', 10, 'bold')).pack(side='left')
+    ttk.Label(cpd_row, text='Cycles per day:', font=('Segoe UI', 10, 'bold')).pack(side='left')
     cpd_var = tk.DoubleVar(value=CYCLES_PER_DAY_DEFAULT)
     ttk.Spinbox(
         cpd_row, from_=0.1, to=3.0, increment=0.1,
@@ -565,23 +800,27 @@ def run_gui(args):
     ).pack(side='left', padx=(6, 8))
     ttk.Label(
         cpd_row,
-        text='0.3 = nhẹ  │  0.5 = vừa (mặc định)  │  1.0 = sạc mỗi ngày  │  1.5 = rất nhiều',
+        text='0.3 = light  │  0.5 = moderate (default)  │  1.0 = daily  │  1.5 = heavy',
         foreground='#64748b', font=('Segoe UI', 8),
     ).pack(side='left')
 
-    # Row 2 – Early-warning threshold (eol_soh_pct)
+    # Row 2 - Laptop type / usage profile
     eol_row = ttk.Frame(tab_time)
     eol_row.pack(fill='x', pady=(0, 4))
-    ttk.Label(eol_row, text='Ngưỡng cảnh báo sớm (SOH %):', font=('Segoe UI', 10, 'bold')).pack(side='left')
-    eol_soh_pct_var = tk.DoubleVar(value=EOL_SOH_PCT_DEFAULT)
-    ttk.Spinbox(
-        eol_row, from_=50.0, to=99.0, increment=5.0,
-        textvariable=eol_soh_pct_var, width=6, format='%.0f',
-    ).pack(side='left', padx=(6, 8))
+    ttk.Label(eol_row, text='Laptop type / usage:', font=('Segoe UI', 10, 'bold')).pack(side='left')
+    laptop_profile_var = tk.StringVar(value=DEFAULT_LAPTOP_PROFILE)
+    profile_combo = ttk.Combobox(
+        eol_row,
+        textvariable=laptop_profile_var,
+        values=list(LAPTOP_PROFILE_THRESHOLDS.keys()),
+        state='readonly',
+        width=14,
+    )
+    profile_combo.pack(side='left', padx=(6, 8))
     ttk.Label(
         eol_row,
-        text=(f'Mức SOH bạn coi là "tuổi thọ thấp".  '
-              f'Model EOL cố định = {SOH_TRAINING_EOL:.0f}% (trục tính tốc độ suy giảm)'),
+        text=(f'Low-health threshold is mapped from the selected profile.  '
+              f'Model EOL stays fixed at {SOH_TRAINING_EOL:.0f}% for degradation-rate calibration.'),
         foreground='#64748b', font=('Segoe UI', 8),
     ).pack(side='left')
 
@@ -592,20 +831,20 @@ def run_gui(args):
     rowA.pack(fill='x', pady=(0, 6))
     ttk.Label(
         rowA,
-        text=f'📅  Kết thúc vòng đời (SOH = {SOH_TRAINING_EOL:.0f}%  — điểm kết thúc của model):',
+        text=f'📅  Model end of life (SOH = {SOH_TRAINING_EOL:.0f}%):',
         font=('Segoe UI', 10, 'bold'),
     ).pack(anchor='w')
-    eol_days_var = tk.StringVar(value='—  (chưa dự đoán)')
+    eol_days_var = tk.StringVar(value='—  (not predicted yet)')
     ttk.Label(rowA, textvariable=eol_days_var, foreground='#0f766e',
               font=('Segoe UI', 11)).pack(anchor='w', padx=14, pady=(2, 0))
 
     # Section B – User threshold
     rowB = ttk.Frame(tab_time)
     rowB.pack(fill='x', pady=(0, 6))
-    threshold_title_var = tk.StringVar(value=f'🔴  Thời điểm SOH xuống còn {EOL_SOH_PCT_DEFAULT:.0f}% (cảnh báo sớm):')
+    threshold_title_var = tk.StringVar(value=f'🔴  Time until SOH reaches {resolve_profile_threshold(DEFAULT_LAPTOP_PROFILE):.0f}%:')
     ttk.Label(rowB, textvariable=threshold_title_var,
               font=('Segoe UI', 10, 'bold')).pack(anchor='w')
-    threshold_var = tk.StringVar(value='—  (chưa dự đoán)')
+    threshold_var = tk.StringVar(value='—  (not predicted yet)')
     ttk.Label(rowB, textvariable=threshold_var, foreground='#b45309',
               font=('Segoe UI', 11, 'bold')).pack(anchor='w', padx=14, pady=(2, 0))
 
@@ -613,16 +852,16 @@ def run_gui(args):
 
     # 5-year projection table
     ttk.Label(
-        tab_time, text='📈  Dự báo SOH trong 5 năm tới:',
+        tab_time, text='📈  5-year SOH forecast:',
         font=('Segoe UI', 10, 'bold')
     ).pack(anchor='w', pady=(0, 4))
 
     proj_cols = ('offset', 'yr_date', 'soh', 'status')
     proj_tree = ttk.Treeview(tab_time, columns=proj_cols, show='headings', height=5)
-    proj_tree.heading('offset',  text='+Năm')
-    proj_tree.heading('yr_date', text='Ngày')
+    proj_tree.heading('offset',  text='+Year')
+    proj_tree.heading('yr_date', text='Date')
     proj_tree.heading('soh',     text='SOH (%)')
-    proj_tree.heading('status',  text='Trạng thái')
+    proj_tree.heading('status',  text='Status')
     proj_tree.column('offset',  width=70,  anchor='center')
     proj_tree.column('yr_date', width=110, anchor='center')
     proj_tree.column('soh',     width=90,  anchor='center')
@@ -638,9 +877,9 @@ def run_gui(args):
     ttk.Label(
         tab_time,
         text=(
-            f'ℹ️  Tốc độ suy giảm được hiệu chỉnh dựa trên điểm EOL của model (SOH = {SOH_TRAINING_EOL:.0f}%).\n'
-            f'    Ngưỡng cảnh báo sớm chỉ thay đổi MỐC THỜI GIAN, không thay đổi tốc độ suy giảm.\n'
-            f'    Tuổi thọ thực tế có thể thấp hơn nếu pin suy giảm nhanh hơn ở giai đoạn cuối.'
+            f'ℹ️  The degradation rate is calibrated to the model EOL point (SOH = {SOH_TRAINING_EOL:.0f}%).\n'
+            f'    The low-health profile only changes the TIME TARGET, not the degradation rate.\n'
+            f'    Real battery life may be shorter if late-stage degradation accelerates.'
         ),
         foreground='#64748b', font=('Segoe UI', 8), justify='left',
     ).pack(anchor='w', pady=(8, 0))
@@ -650,14 +889,14 @@ def run_gui(args):
     # ══════════════════════════════════════════════════════════════════════════
 
     ttk.Label(
-        tab_feat, text='Thông số đầu vào đã lấy từ pin',
+        tab_feat, text='Input features captured from the battery',
         font=('Segoe UI', 12, 'bold')
     ).pack(anchor='w')
 
     feat_cols = ('param', 'value')
     tree = ttk.Treeview(tab_feat, columns=feat_cols, show='headings', height=16)
-    tree.heading('param', text='Thông số')
-    tree.heading('value', text='Giá trị')
+    tree.heading('param', text='Feature')
+    tree.heading('value', text='Value')
     tree.column('param', width=310, anchor='w')
     tree.column('value', width=180, anchor='w')
     vsb = ttk.Scrollbar(tab_feat, orient='vertical', command=tree.yview)
@@ -670,8 +909,8 @@ def run_gui(args):
     # ══════════════════════════════════════════════════════════════════════════
 
     def refresh_time_display(*_):
-        """Read last_state + cpd_var + eol_soh_pct_var → repopulate Tab 1 widgets.
-        Called after every prediction AND whenever either spinbox changes.
+        """Read last_state + cpd_var + profile selector -> repopulate Tab 1 widgets.
+        Called after every prediction and whenever either control changes.
         *_ absorbs extra args passed by tkinter's trace mechanism.
         """
         pred    = last_state.get('pred')
@@ -686,22 +925,18 @@ def run_gui(args):
         except Exception:
             cpd = CYCLES_PER_DAY_DEFAULT
 
-        try:
-            eol_pct = float(eol_soh_pct_var.get())
-            if not (1.0 <= eol_pct <= 100.0):
-                eol_pct = EOL_SOH_PCT_DEFAULT
-        except Exception:
-            eol_pct = EOL_SOH_PCT_DEFAULT
+        profile_name = laptop_profile_var.get()
+        eol_pct = resolve_profile_threshold(profile_name)
 
-        # Update the section-B title to reflect current spinbox value
+        # Update the section-B title to reflect the selected profile
         threshold_title_var.set(
-            f'🔴  Thời điểm SOH xuống còn {eol_pct:.0f}% (cảnh báo sớm):'
+            f'🔴  Time until SOH reaches {eol_pct:.0f}% ({profile_name}):'
         )
 
         est = compute_time_estimates(pred, soh_raw, cpd, eol_pct)
 
         if est is None:
-            eol_days_var.set('Không đủ dữ liệu để tính')
+            eol_days_var.set('Not enough data to calculate')
             threshold_var.set('—')
             for item in proj_tree.get_children():
                 proj_tree.delete(item)
@@ -709,22 +944,22 @@ def run_gui(args):
 
         # ── Section A: Model EOL ──────────────────────────────────────────────
         eol_days_var.set(
-            f"{est['days_remaining']:,.0f} ngày  "
-            f"(≈ {est['eol_years']} năm {est['eol_months']} tháng)  "
-            f"—  đến ngày {est['eol_date'].strftime('%d/%m/%Y')}"
+            f"{est['days_remaining']:,.0f} days  "
+            f"(≈ {est['eol_years']} years {est['eol_months']} months)  "
+            f"—  until {est['eol_date'].strftime('%d/%m/%Y')}"
         )
 
         # ── Section B: User threshold ─────────────────────────────────────────
         if est['threshold_already_crossed']:
             threshold_var.set(
-                f'⚠️  SOH hiện tại đã ≤ {eol_pct:.0f}% — ngưỡng cảnh báo đã qua rồi'
+                f'⚠️  Current SOH is already <= {eol_pct:.0f}% - the threshold has passed'
             )
         else:
-            extra_note = '  ⚠️ (ngoài vùng model, dự đoán kém chính xác hơn)' \
+            extra_note = '  ⚠️ (outside the model range, less accurate)' \
                          if est['threshold_extrapolated'] else ''
             threshold_var.set(
-                f"Dự kiến: Tháng {est['threshold_date'].strftime('%m/%Y')}  "
-                f"({est['threshold_years']} năm {est['threshold_months']} tháng nữa)"
+                f"Expected: {est['threshold_date'].strftime('%m/%Y')}  "
+                f"({est['threshold_years']} years {est['threshold_months']} months left)"
                 f"{extra_note}"
             )
 
@@ -735,24 +970,24 @@ def run_gui(args):
         for i, p in enumerate(est['projections']):
             sv = p['soh']
             if sv >= 90:
-                tag, emoji, label = 'good', '🟢', 'Tốt'
+                tag, emoji, label = 'good', '🟢', 'Good'
             elif sv >= 80:
-                tag, emoji, label = 'ok',   '🟡', 'Bình thường'
+                tag, emoji, label = 'ok',   '🟡', 'Normal'
             elif sv >= 60:
-                tag, emoji, label = 'warn', '🟠', 'Đang xuống cấp – theo dõi'
+                tag, emoji, label = 'warn', '🟠', 'Degrading - monitor'
             else:
-                tag, emoji, label = 'bad',  '🔴', 'Cần xem xét thay pin'
+                tag, emoji, label = 'bad',  '🔴', 'Consider battery replacement'
 
             proj_tree.insert('', 'end', tags=(tag,), values=(
-                f'+{i + 1} năm',
+                f'+{i + 1}',
                 p['date'].strftime('%d/%m/%Y'),
                 f'{sv:.1f}%',
                 f'{emoji}  {label}',
             ))
 
-    # Auto-refresh whenever either spinbox changes
+    # Auto-refresh whenever either control changes
     cpd_var.trace_add('write', refresh_time_display)
-    eol_soh_pct_var.trace_add('write', refresh_time_display)
+    laptop_profile_var.trace_add('write', refresh_time_display)
 
     # ══════════════════════════════════════════════════════════════════════════
     # on_result  (called from background thread via gui_thread_worker)
@@ -761,7 +996,7 @@ def run_gui(args):
     def on_result(pred, vec, src, report):
         # ── Top card ──────────────────────────────────────────────────────────
         pred_var.set(f'{pred:.2f} cycles')
-        src_var.set(f'Nguồn model: {os.path.basename(src)}')
+        src_var.set(f'Model source: {os.path.basename(src)}')
 
         cycle = report.get('cycle_count')
         cycle_badge.config(
@@ -790,22 +1025,34 @@ def run_gui(args):
         if soh_display > 100:
             red_lbl.config(
                 text=(
-                    '⚠️  CẢNH BÁO: SOH > 100% – Full charge capacity > Design capacity.\n'
-                    '    Battery report có thể sai hoặc WMI trả về dữ liệu không đúng scale.'
+                    '⚠️  WARNING: SOH > 100% - Full charge capacity > Design capacity.\n'
+                    '    The battery report may be inaccurate or WMI may return a wrong scale.'
                 )
             )
             red_warning.pack(fill='x', pady=(0, 6))
         else:
             red_warning.pack_forget()
 
+        # if report.get('_is_charging', False):
+        #     orange_lbl.config(
+        #         # text=(
+        #         #     '🔌  CHARGER DETECTED: The prediction was made while the charger was plugged in.\n'
+        #         #     '    Charging current is NOT the same as discharge current — the model may give\n'
+        #         #     '    inconsistent results. For best accuracy, unplug the charger and re-run.'
+        #         # )
+        #     )
+        #     orange_warning.pack(fill='x', pady=(0, 6))
+        # else:
+        #     orange_warning.pack_forget()
+
         try:
             dmax = vec[FEATURE_ORDER.index('Discharge_CapacitymAh_max')]
             if dmax < 10_000:
                 yellow_lbl.config(
                     text=(
-                        f'ℹ️  GHI CHÚ: Discharge_CapacitymAh_max = {dmax:.2f} '
-                        f'(rất nhỏ so với dữ liệu huấn luyện ~25,000).\n'
-                        f'    Tăng --samples lên 15–20 và --interval lên 3–5 giây để cải thiện độ chính xác.'
+                        f'ℹ️  NOTE: Discharge_CapacitymAh_max = {dmax:+.2f} '
+                        f'(very small compared to training data ~25,000).\n'
+                        f'    Increase --samples to 15-20 and --interval to 3-5 seconds for better accuracy.'
                     )
                 )
                 yellow_warning.pack(fill='x')
@@ -818,7 +1065,7 @@ def run_gui(args):
         for r in tree.get_children():
             tree.delete(r)
         for name, val in zip(FEATURE_ORDER, vec):
-            tree.insert('', 'end', values=(name, f'{val:.4f}'))
+            tree.insert('', 'end', values=(name, f'{val:+.4f}'))
 
         # ── Store result and refresh time tab ─────────────────────────────────
         last_state['pred']    = pred
@@ -832,10 +1079,34 @@ def run_gui(args):
     def on_click():
         pred_var.set('Running...')
         red_warning.pack_forget()
+        orange_warning.pack_forget()
         yellow_warning.pack_forget()
+
+        def on_error(exc, tb=''):
+            short = str(exc)
+            pred_var.set('⚠️  Lỗi dự đoán')
+            src_var.set(f'Model: {MODEL_PATH}')
+            # Print full traceback to console for debugging
+            print('\n[ERROR] Prediction failed:\n', tb or short)
+            # Show popup with actionable details
+            from tkinter import messagebox
+            detail_lines = [
+                f'Chi tiết lỗi:\n',
+                f'{short}\n',
+            ]
+            if tb:
+                # Show last 3 lines of traceback (most relevant)
+                tb_tail = '\n'.join(tb.strip().splitlines()[-6:])
+                detail_lines.append(f'\nTraceback (cuối):\n{tb_tail}')
+            detail_lines.append(
+                f'\n\nĐường dẫn model:\n{MODEL_PATH}\n'
+                f'sklearn: {_SKLEARN_VERSION or "không tìm thấy"}'
+            )
+            messagebox.showerror('Lỗi dự đoán', ''.join(detail_lines))
+
         t = threading.Thread(
             target=gui_thread_worker,
-            args=(args.report, args.samples, args.interval, on_result),
+            args=(args.report, args.samples, args.interval, root, on_result, on_error),
             daemon=True,
         )
         t.start()
@@ -855,15 +1126,15 @@ def main():
     p.add_argument('--cli',      action='store_true',
                    help='Run in command-line mode (no GUI)')
     p.add_argument('--report',   default='battery-report.html',
-                   help='Path to Windows battery-report HTML')
+                   help='Path to the Windows battery-report HTML file')
     p.add_argument('--samples',  type=int,   default=8,
                    help='Number of WMI samples to collect')
     p.add_argument('--interval', type=float, default=1.5,
                    help='Seconds between WMI samples')
     p.add_argument('--cpd',      type=float, default=CYCLES_PER_DAY_DEFAULT,
-                   help='Cycles per day (CLI time-estimate only; GUI has a live spinbox)')
-    p.add_argument('--eol',      type=float, default=EOL_SOH_PCT_DEFAULT,
-                   help=f'Early-warning SOH threshold %% (default {EOL_SOH_PCT_DEFAULT:.0f}; GUI has a live spinbox)')
+                   help='Cycles per day (CLI time estimate only; GUI uses a live selector)')
+    p.add_argument('--profile', choices=list(LAPTOP_PROFILE_THRESHOLDS.keys()), default=DEFAULT_LAPTOP_PROFILE,
+                   help='Laptop usage profile used to choose the low-health SOH threshold')
     args = p.parse_args()
 
     if args.cli:
